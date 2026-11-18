@@ -1,8 +1,9 @@
-import os, json, re, pathlib, http.server, urllib.parse, webbrowser, threading, datetime, subprocess, textwrap
+import os, json, re, pathlib, http.server, urllib.parse, webbrowser, threading, datetime, subprocess, textwrap, secrets, time
 from html import escape
 HOME=pathlib.Path.home()
 ROOTS=[HOME/'.codex'/'skills',HOME/'.agents'/'skills']
-items=[]
+sessions={}
+sessions_lock=threading.Lock()
 def metadata(text):
  # Read only the front matter; this is a limited parser, not YAML validation.
  lines=text.splitlines()
@@ -24,7 +25,6 @@ def metadata(text):
  return fields.get('name'),fields.get('description')
 
 def scan(roots):
- global items
  found=[]; errors=[]
  for root in roots:
   p=pathlib.Path(root).expanduser()
@@ -39,14 +39,29 @@ def scan(roots):
      s=f.read_text(encoding='utf-8-sig'); name,desc=metadata(s)
      found.append({'name':name or f.parent.name,'description':desc or '未标注用途','path':str(f),'root':str(p),'modified':datetime.datetime.fromtimestamp(f.stat().st_mtime).strftime('%Y-%m-%d %H:%M'),'basic_ok':bool(name and desc),'warning':'包含 Git LFS 指针' if s.startswith('version https://git-lfs.github.com/spec/') else ''})
     except (OSError,UnicodeError) as e: errors.append(f'无法读取 {f}：{e}')
- items=list({i['path'].lower():i for i in found}.values()); return {'skills':items,'errors':errors}
+ items=list({i['path'].lower():i for i in found}.values()); token=secrets.token_urlsafe(32)
+ with sessions_lock:
+  now=time.monotonic()
+  for key in list(sessions):
+   if now-sessions[key][0]>3600: del sessions[key]
+  sessions[token]=(now,{i['path'] for i in items})
+ return {'skills':items,'errors':errors,'scan_token':token}
+
+def indexed_path(query):
+ token=query.get('token',[''])[0]; path=query.get('path',[''])[0]
+ with sessions_lock:
+  session=sessions.get(token)
+  if not session or time.monotonic()-session[0]>3600 or path not in session[1]: return None
+ f=pathlib.Path(path)
+ if f.name.lower()!='skill.md' or f.is_symlink() or not f.is_file(): return None
+ return path
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path=='/api/skills':
    data=json.dumps(scan(ROOTS),ensure_ascii=False).encode(); self.send_response(200); self.send_header('Content-Type','application/json; charset=utf-8'); self.end_headers(); self.wfile.write(data); return
   if self.path.startswith('/api/check?'):
-   path=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('path',[''])[0]
-   if not any(i['path']==path for i in items): self.send_error(404); return
+   path=indexed_path(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+   if not path: self.send_error(404); return
    f=pathlib.Path(path); result={'missing':[], 'lfs':[], 'scripts':[], 'errors':[]}
    try:
     body=f.read_text(encoding='utf-8-sig'); root=f.parent
@@ -66,9 +81,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
    except (OSError,UnicodeError) as e: result['errors'].append(str(e))
    data=json.dumps(result,ensure_ascii=False).encode(); self.send_response(200); self.send_header('Content-Type','application/json; charset=utf-8'); self.end_headers(); self.wfile.write(data); return
   if self.path.startswith('/api/origin?'):
-   path=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('path',[''])[0]
-   allowed=next((i for i in items if i['path']==path),None)
-   if not allowed: self.send_error(404); return
+   path=indexed_path(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+   if not path: self.send_error(404); return
    result={'remote':None,'commit':None,'url':None,'error':None}
    try:
     for key,args in [('remote',['remote','get-url','origin']),('commit',['rev-parse','HEAD'])]:
