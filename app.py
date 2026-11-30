@@ -1,4 +1,4 @@
-import os, json, re, pathlib, http.server, urllib.parse, webbrowser, threading, datetime, subprocess, textwrap, secrets, time
+import os, json, re, pathlib, http.server, urllib.parse, webbrowser, threading, datetime, subprocess, textwrap, secrets, time, sys, shutil
 from html import escape
 HOME=pathlib.Path.home()
 ROOTS=[HOME/'.codex'/'skills',HOME/'.agents'/'skills']
@@ -25,10 +25,14 @@ def metadata(text):
  return fields.get('name'),fields.get('description')
 
 def scan(roots):
- found=[]; errors=[]
+ found=[]; errors=[]; root_stats=[]
  for root in roots:
   p=pathlib.Path(root).expanduser()
-  if not p.is_dir(): errors.append(f'目录不存在或无法访问：{p}'); continue
+  start=len(found); error_start=len(errors)
+  if not p.is_dir():
+   errors.append(f'目录不存在或无法访问：{p}')
+   root_stats.append({'path':str(p),'count':0,'status':'不可用'})
+   continue
   def onerror(err): errors.append(f'扫描失败：{err}')
   for folder, dirs, files in os.walk(p, onerror=onerror, followlinks=False):
    dirs[:]=[d for d in dirs if not (pathlib.Path(folder)/d).is_symlink()]
@@ -39,13 +43,14 @@ def scan(roots):
      s=f.read_text(encoding='utf-8-sig'); name,desc=metadata(s)
      found.append({'name':name or f.parent.name,'description':desc or '未标注用途','path':str(f),'root':str(p),'modified':datetime.datetime.fromtimestamp(f.stat().st_mtime).strftime('%Y-%m-%d %H:%M'),'basic_ok':bool(name and desc),'warning':'包含 Git LFS 指针' if s.startswith('version https://git-lfs.github.com/spec/') else ''})
     except (OSError,UnicodeError) as e: errors.append(f'无法读取 {f}：{e}')
+  root_stats.append({'path':str(p),'count':len(found)-start,'status':'部分失败' if len(errors)>error_start else '完成'})
  items=list({i['path'].lower():i for i in found}.values()); token=secrets.token_urlsafe(32)
  with sessions_lock:
   now=time.monotonic()
   for key in list(sessions):
    if now-sessions[key][0]>3600: del sessions[key]
   sessions[token]=(now,{i['path'] for i in items})
- return {'skills':items,'errors':errors,'scan_token':token}
+ return {'skills':items,'errors':errors,'scan_token':token,'roots':root_stats}
 
 def indexed_path(query):
  token=query.get('token',[''])[0]; path=query.get('path',[''])[0]
@@ -57,6 +62,9 @@ def indexed_path(query):
  return path
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
+  if self.path=='/api/environment':
+   result={'python':sys.version.split()[0], 'git_available':bool(shutil.which('git')), 'roots':[{'path':str(p),'exists':p.is_dir()} for p in ROOTS]}
+   data=json.dumps(result,ensure_ascii=False).encode(); self.send_response(200); self.send_header('Content-Type','application/json; charset=utf-8'); self.end_headers(); self.wfile.write(data); return
   if self.path=='/api/skills':
    data=json.dumps(scan(ROOTS),ensure_ascii=False).encode(); self.send_response(200); self.send_header('Content-Type','application/json; charset=utf-8'); self.end_headers(); self.wfile.write(data); return
   if self.path.startswith('/api/check?'):
